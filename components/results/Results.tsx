@@ -75,7 +75,8 @@ export function Results({ user }: { user: User }) {
   const publish = async (on: boolean) => {
     try {
       await api("/admin/event", { method: "PUT", body: { resultsPublished: on } });
-      toast({ tone: "ok", title: on ? "Results published" : "Results hidden again", body: "Recorded on the undo stack" });
+      toast({ tone: "ok", title: on ? "Results published" : "Results hidden again",
+        body: on ? "Scores and votes are now locked. Recorded on the undo stack" : "Scoring and voting can resume. Recorded on the undo stack" });
     } catch (e) { toast({ tone: "warn", title: "Could not change", body: errorMessage(e) }); }
   };
 

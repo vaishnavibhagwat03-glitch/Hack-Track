@@ -93,8 +93,11 @@ export function JudgingSession({ projectId, user }: { projectId: number; user: U
     setSaved(a.updatedAt ? { at: Date.parse(a.updatedAt), weighted: a.weighted ?? null } : null);
   }, [a, projectId]);
 
-  const judgingOpen = q.data?.judgingOpen ?? false;
+  const published = !!boot?.event.resultsPublished;
+  const judgingOpen = (q.data?.judgingOpen ?? false) && !published;
   const locked = !judgingOpen || (a?.status === "submitted" && !editing);
+  // Editing a submitted score: the submitted one stays official until "Submit again", so no drafts are saved.
+  const resubmitting = a?.status === "submitted" && editing;
   const scored = leaves.filter((c) => scores[c.id] != null).length;
   const done = rows.filter((r) => r.status === "submitted").length;
 
@@ -106,7 +109,7 @@ export function JudgingSession({ projectId, user }: { projectId: number; user: U
   };
 
   // Debounced autosave of drafts through the C++ client.
-  const dirty = !!a && !locked && (JSON.stringify(scores) !== JSON.stringify(a.scores) || notes !== a.notes || confidence !== a.confidence);
+  const dirty = !!a && !locked && !resubmitting && (JSON.stringify(scores) !== JSON.stringify(a.scores) || notes !== a.notes || confidence !== a.confidence);
   useEffect(() => {
     if (!dirty) return;
     const id = setTimeout(() => { send("save").catch((e) => setError(errorMessage(e))); }, 900);
@@ -120,7 +123,7 @@ export function JudgingSession({ projectId, user }: { projectId: number; user: U
   };
 
   const saveDraft = async () => {
-    if (locked) return;
+    if (locked || resubmitting) return;
     try {
       await send("save");
       toast({ tone: "ok", title: "Draft saved", body: `PUT /judging/${projectId} · validated by the C++ client` });
@@ -243,6 +246,7 @@ export function JudgingSession({ projectId, user }: { projectId: number; user: U
                     <p>{scored}/{leaves.length} CRITERIA</p>
                     <p className="mt-1" aria-live="polite">
                       {a.status === "submitted" && !editing ? <span className="flex items-center gap-1 text-ok"><Lock className="size-3" />SUBMITTED</span>
+                        : resubmitting ? "EDITING · SUBMIT AGAIN TO REPLACE"
                         : saved && now ? `SAVED ${relativeTime(saved.at, now).toUpperCase()}` : "NOT SAVED"}
                     </p>
                   </div>
@@ -277,7 +281,7 @@ export function JudgingSession({ projectId, user }: { projectId: number; user: U
                 </AnimatePresence>
 
                 {!judgingOpen ? (
-                  <p className="flex items-center gap-2 rounded-sm border border-line p-3 text-[12.5px] text-muted"><Lock className="size-3.5" />Judging is closed. Scores can no longer be changed.</p>
+                  <p className="flex items-center gap-2 rounded-sm border border-line p-3 text-[12.5px] text-muted"><Lock className="size-3.5" />{published ? "Results are published. Scores are locked." : "Judging is closed. Scores can no longer be changed."}</p>
                 ) : a.status === "submitted" && !editing ? (
                   <div className="space-y-2">
                     <p className="flex items-center gap-2 rounded-sm border border-line p-3 text-[12.5px] text-muted"><Lock className="size-3.5" />Submitted {a.submittedAt && fmtUTC(a.submittedAt)}. You can still edit while judging is open; you must submit again.</p>
@@ -285,8 +289,12 @@ export function JudgingSession({ projectId, user }: { projectId: number; user: U
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 gap-2 pt-1">
-                    <Button type="button" size="lg" onClick={saveDraft}><Save className="size-3.5" />Save draft <Kbd className="ml-1">S</Kbd></Button>
-                    <Button type="submit" size="lg" variant="primary">Submit score <Kbd className="ml-1 border-accent-ink/20 bg-accent-ink/10 text-accent-ink">↵</Kbd></Button>
+                    {resubmitting ? (
+                      <Button type="button" size="lg" onClick={() => { setEditing(false); setScores(a.scores); setNotes(a.notes); setConfidence(a.confidence); setMissing([]); }}><X className="size-3.5" />Cancel edit</Button>
+                    ) : (
+                      <Button type="button" size="lg" onClick={saveDraft}><Save className="size-3.5" />Save draft <Kbd className="ml-1">S</Kbd></Button>
+                    )}
+                    <Button type="submit" size="lg" variant="primary">{resubmitting ? "Submit again" : "Submit score"} <Kbd className="ml-1 border-accent-ink/20 bg-accent-ink/10 text-accent-ink">↵</Kbd></Button>
                   </div>
                 )}
                 <p className="hidden pt-1 text-center font-mono text-[10px] text-muted md:block">1–{Math.min(9, leaves.length)} FOCUS CRITERION · ←/→ ADJUST · J/K PROJECT · ESC QUEUE</p>

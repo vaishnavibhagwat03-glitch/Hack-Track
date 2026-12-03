@@ -76,8 +76,10 @@ export function JudgingOps() {
   const addConflict = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await api("/admin/conflicts", { method: "POST", body: form });
-      toast({ tone: "ok", title: "Conflict recorded", body: `${form.judgeId} will never be assigned to ${form.teamId}` });
+      const r = await api<{ removedAssignments?: number }>("/admin/conflicts", { method: "POST", body: form });
+      toast({ tone: "ok", title: "Conflict recorded", body: r.removedAssignments
+        ? `${form.judgeId} was taken off ${form.teamId}'s project and will never be assigned to it again`
+        : `${form.judgeId} will never be assigned to ${form.teamId}` });
       setForm({ judgeId: "", teamId: "", reason: "" });
     } catch (err) { toast({ tone: "warn", title: "Could not add conflict", body: errorMessage(err) }); }
   };

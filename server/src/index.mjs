@@ -37,6 +37,9 @@ const server = createServer((req, res) => {
 
     // Dev-only switch so the retry behaviour can be shown live.
     if (url.pathname === "/v1/_chaos" && req.method === "POST") {
+      // Admins only: the C++ client forwards the admin's token.
+      const me = handle({ method: "GET", path: "/v1/me", query: url.searchParams, headers: req.headers, body: {}, ip: "" });
+      if (me.status !== 200 || me.body.role !== "admin") return send(403, { error: "Forbidden", message: "Only admin accounts can do this" });
       chaos = Math.min(1, Math.max(0, Number(url.searchParams.get("rate") ?? 0)));
       return send(200, { chaos });
     }

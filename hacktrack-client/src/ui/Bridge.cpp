@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 
 #include "../core/ApiError.h"
 #include "httplib.h"
@@ -73,6 +74,16 @@ int runBridge(HackTrack& app, int port, const std::string& listenHost, const std
             } catch (const ApiError& e) {
                 res.status = e.status;
                 res.set_content(json{{"error", e.code}, {"message", e.what()}}.dump(), "application/json");
+            } catch (const json::exception&) {
+                // A field of the wrong type (e.g. {"email": 5}) or a body that is not an object.
+                res.status = 400;
+                res.set_content(json{{"error", "InvalidField"}, {"message", "A field has the wrong type"}}.dump(), "application/json");
+            } catch (const std::invalid_argument&) {
+                res.status = 400;
+                res.set_content(json{{"error", "InvalidField"}, {"message", "A number in the address is not valid"}}.dump(), "application/json");
+            } catch (const std::out_of_range&) {
+                res.status = 400;
+                res.set_content(json{{"error", "InvalidField"}, {"message", "A number in the address is out of range"}}.dump(), "application/json");
             } catch (const std::exception& e) {
                 res.status = 500;
                 res.set_content(json{{"error", "ClientError"}, {"message", e.what()}}.dump(), "application/json");
@@ -92,9 +103,12 @@ int runBridge(HackTrack& app, int port, const std::string& listenHost, const std
 
     // health & introspection
     srv.Get("/api/health", wrap([&](auto&, auto&) { return app.health(); }));
-    srv.Get("/api/ds", wrap([&](auto&, auto&) { return app.inspector(); }));
-    srv.Get("/api/trace", wrap([&](auto& r, auto&) { return app.trace(std::stoll(param(r, "since", "0"))); }));
-    srv.Get("/api/bench", wrap([&](auto& r, auto&) {
+    // The inspector and the trace show names, paths and team members: signed-in users only.
+    srv.Get("/api/ds", wrap([&](auto&, auto& t) { app.requireSession(t); return app.inspector(); }));
+    srv.Get("/api/trace", wrap([&](auto& r, auto& t) { app.requireSession(t); return app.trace(std::stoll(param(r, "since", "0"))); }));
+    // The benchmark keeps the client busy for seconds (one request at a time): admins only.
+    srv.Get("/api/bench", wrap([&](auto& r, auto& t) {
+        if (app.requireSession(t).user.role != "admin") throw ApiError(403, "Forbidden", "Only admin accounts can do this");
         DynArray<int> sizes;
         std::string s = param(r, "sizes", "100,1000,10000");
         size_t start = 0;
@@ -120,7 +134,7 @@ int runBridge(HackTrack& app, int port, const std::string& listenHost, const std
     srv.Get("/api/bootstrap", wrap([&](auto&, auto& t) { return app.bootstrap(t); }));
     srv.Get("/api/projects", wrap([&](auto& r, auto& t) { return app.listProjects(t, param(r, "sort", "recent"), param(r, "track"), param(r, "q")); }));
     srv.Get(R"(/api/projects/(\d+))", wrap([&](auto& r, auto& t) { return app.getProject(t, id(r)); }));
-    srv.Get(R"(/api/projects/(\d+)/comments)", wrap([&](auto& r, auto&) { return app.comments(id(r)); }));
+    srv.Get(R"(/api/projects/(\d+)/comments)", wrap([&](auto& r, auto& t) { return app.comments(t, id(r)); }));
     srv.Post(R"(/api/projects/(\d+)/comments)", wrap([&](auto& r, auto& t) { return app.addComment(t, id(r), body(r)); }));
 
     // teams & submission

@@ -118,7 +118,7 @@ json HackTrack::voting(const std::string& token) {
         projects.push_back(j);
     }
     int used = (int)mine.size();
-    json out = {{"open", event_.votingOpen}, {"votesPerUser", event_.votesPerUser}, {"remaining", std::max(0, event_.votesPerUser - used)},
+    json out = {{"open", event_.votingOpen && !event_.resultsPublished}, {"votesPerUser", event_.votesPerUser}, {"remaining", std::max(0, event_.votesPerUser - used)},
                 {"myVotes", mine}, {"projects", projects}, {"order", "Fisher-Yates shuffle seeded by your user id"}};
     if (s.user.role == "admin" || event_.resultsPublished) {
         DynArray<Vote> all = votesFrom(call("GET", "/v1/votes", nullptr, token, "Load votes for tally"));
@@ -147,9 +147,10 @@ json HackTrack::voting(const std::string& token) {
 }
 
 json HackTrack::castVote(const std::string& token, int projectId) {
-    Session s = requireSession(token);
+    Session s = requireRole(token, "participant");  // judges and admins do not vote
     refresh(token);
     if (!event_.votingOpen) throw ApiError(422, "VotingClosed", "Voting is closed");
+    if (event_.resultsPublished) throw ApiError(422, "VotingClosed", "Results are published; voting is closed");
     const Project* p = projectCache_.get(projectId);
     if (p && !s.user.teamId.empty() && p->teamId == s.user.teamId) throw ApiError(422, "OwnProject", "You cannot vote for your own team");
     json b = {{"projectId", projectId}};
@@ -157,7 +158,7 @@ json HackTrack::castVote(const std::string& token, int projectId) {
 }
 
 json HackTrack::withdrawVote(const std::string& token, int projectId) {
-    requireSession(token);
+    requireRole(token, "participant");
     return call("DELETE", "/v1/votes/" + std::to_string(projectId), nullptr, token, "Withdraw vote");
 }
 

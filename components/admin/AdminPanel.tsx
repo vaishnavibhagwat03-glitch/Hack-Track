@@ -102,7 +102,7 @@ function Phases({ event }: { event: Event }) {
     <Panel title="Phases" meta="EACH SWITCH IS UNDOABLE">
       <Switch label="Judging open" description="Judges can save and submit scores. The C++ client refuses score requests while closed." checked={event.judgingOpen} onChange={set("judgingOpen")} />
       <Switch label="Community voting open" description={`Each account has ${event.votesPerUser} votes; own-team votes are refused.`} checked={event.votingOpen} onChange={set("votingOpen")} />
-      <Switch label="Results published" description="Unlocks the leaderboard, prizes, vote tally and certificates for everyone." checked={event.resultsPublished} onChange={set("resultsPublished")} />
+      <Switch label="Results published" description="Unlocks the leaderboard, prizes, vote tally and certificates for everyone, and locks judges' scores and community votes." checked={event.resultsPublished} onChange={set("resultsPublished")} />
     </Panel>
   );
 }
@@ -124,6 +124,7 @@ function RolesPermissions({ me }: { me: User }) {
   const users = useApi<User[]>("/admin/users");
   const setRole = async (u: User, role: Role) => {
     if (role === u.role) return;
+    if (u.role === "judge" && !window.confirm(`${u.name} stops being a judge: their assignments, scores and conflicts of interest are removed. Undo brings them all back. Continue?`)) return;
     try { await api(`/admin/users/${u.id}/role`, { method: "PUT", body: { role } }); undoToast(`${u.name} is now ${ROLE_LABEL[role]}`); }
     catch (x) { toast({ tone: "warn", title: "Role not changed", body: errorMessage(x) }); }
   };

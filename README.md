@@ -4,19 +4,30 @@
 Data Structures course project · Department of Computer Engineering, VIT Pune · 2026–27
 
 ```
- Browser ── Next.js website (:3000)            the only user interface; no business logic
-              │  HTTP/JSON
-              ▼
-          HackTrack C++17 client (:8080)        every request passes through here
-              │  HTTP/JSON (cpp-httplib)        own data structures, no STL containers
-              ▼
-          Node.js server (:4000)                applies the rules, talks to the database
-              │
-              ▼
-          SQLite  (server/data/hacktrack.db)    permanent storage
+ FRONTEND   Browser ── Next.js website (:3000)    the only user interface; no business logic
+                         │  HTTP/JSON
+                         ▼
+ CLIENT     HackTrack C++17 client (:8080)        every request passes through here
+                         │  HTTP/JSON (cpp-httplib)   own data structures, no STL containers
+                         ▼
+ BACKEND    Node.js server (:4000)                the rules, sessions and passwords
+                         │
+                         ▼
+            SQLite  (server/data/hacktrack.db)    permanent storage
 ```
 
 The website **never** talks to the server. Stop the C++ client and the website stops working.
+
+### The C++ program is the client, not the backend
+
+| | C++ client | Node.js server + SQLite (backend) |
+|---|---|---|
+| Stores data | No: only a cache of what the server sent, rebuilt every few seconds | Yes, the only copy (SQLite) |
+| Decides the rules | Checks early, so a bad request is never sent (deadline, score range, roles, lockout) | Checks every rule again and has the final say; it never trusts the client |
+| Sees secrets | Only what the signed-in user may see: no other teams' invite codes or drafts, no password hashes | Everything |
+| Computes | Ranking (sparse matrix → max-heap), judge assignment (circular list + conflict graph), vote tally, sorting, searching | Nothing beyond storing and checking |
+
+The C++ client listens on port 8080 only so the web page can reach it. A browser cannot start or call a native program directly, so the page talks to it over localhost, the way a desktop app's local agent works. All its own requests go *out* to the server through the request queue, as an HTTP client.
 
 ## Run it
 
@@ -76,7 +87,7 @@ All structures are hand-written C++ class templates in [hacktrack-client/src/ds]
 | 4 Trees | Max-heap | [MaxHeap.h](hacktrack-client/src/ds/MaxHeap.h) | Leaderboard; People's Choice vote ranking | build O(n), extract O(log n) |
 | 5 Graphs | Adjacency matrix + lists, BFS, DFS | [Graph.h](hacktrack-client/src/ds/Graph.h) | Judge–team conflict check before assignment | lookup O(1), traversal O(V + E) |
 | 6 Hashing | Separate chaining | [HashChaining.h](hacktrack-client/src/ds/HashChaining.h) | Session token → role; users; projects; id → index; failed sign-ins → lockout | O(1) avg |
-| 6 Hashing | Linear probing | [HashProbing.h](hacktrack-client/src/ds/HashProbing.h) | Invite code → team (tombstones on delete) | O(1) avg |
+| 6 Hashing | Linear probing | [HashProbing.h](hacktrack-client/src/ds/HashProbing.h) | Invite code → team, for the codes this user may see (a hit skips the server lookup; tombstones on delete) | O(1) avg |
 
 Algorithms from the report:
 
@@ -101,10 +112,10 @@ npm test     # server rule tests + C++ data-structure/algorithm tests + report T
 
 | Suite | What | Count |
 |---|---|---|
-| [server/test](server/test/server.test.mjs) | Server rules (auth, Google sign-in, demo logins off, deadline, teams, conflicts, scores, votes, restore) | 17 |
+| [server/test](server/test/server.test.mjs) | Server rules (auth, Google sign-in, demo logins off, deadline, teams, conflicts, scores, votes, restore, draft privacy, locks after publishing, event dates, judge demotion, invite-code privacy, sign-in limit) | 29 |
 | [test_ds.cpp](hacktrack-client/tests/test_ds.cpp) | Every data structure, sort and search | 17 tests, 184 checks |
 | [test_algorithms.cpp](hacktrack-client/tests/test_algorithms.cpp) | Assignment, ranking, normalisation, vote tally, rubric | 8 |
-| [test_integration.cpp](hacktrack-client/tests/test_integration.cpp) via [integration.mjs](scripts/integration.mjs) | Report Table 3 test cases and the sign-in lockout, against a fresh server | 10 |
+| [test_integration.cpp](hacktrack-client/tests/test_integration.cpp) via [integration.mjs](scripts/integration.mjs) | Report Table 3 test cases, the sign-in lockout, voting roles, draft privacy, judge demotion undo and joining by code, against a fresh server | 14 |
 
 Report Table 3 cases, all automated:
 1. Wrong password gives 401.

@@ -97,14 +97,17 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     q(`SELECT u.*, m.team_id, j.id AS judge_id FROM users u
        LEFT JOIN team_members m ON m.user_id = u.id LEFT JOIN judges j ON j.user_id = u.id WHERE u.id = ?`).get(id);
 
-  function teamOut(t) {
+  /** viewer: the signed-in user, or `true` when the caller may see the invite code. */
+  function teamOut(t, viewer = null) {
     const members = q(
       `SELECT u.id, u.name, u.handle, u.country, m.role FROM team_members m JOIN users u ON u.id = m.user_id
        WHERE m.team_id = ? ORDER BY m.role = 'captain' DESC, m.joined_at, u.name`,
     ).all(t.id);
     const p = q("SELECT id FROM projects WHERE team_id = ?").get(t.id);
     return {
-      id: t.id, name: t.name, inviteCode: t.invite_code, createdAt: t.created_at, projectId: p?.id ?? null,
+      id: t.id, name: t.name, createdAt: t.created_at, projectId: p?.id ?? null,
+      // The code lets anyone join the team: only its members and admins get it.
+      ...(viewer === true || viewer?.role === "admin" || viewer?.team_id === t.id ? { inviteCode: t.invite_code } : {}),
       members: members.map((m) => ({ userId: m.id, name: m.name, handle: m.handle, role: m.role, country: m.country, initials: initials(m.name) })),
     };
   }
@@ -140,6 +143,8 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     return u;
   }
   const deadlinePassed = () => now() > event().deadline;
+  // Draft projects are visible only to their own team and to admins.
+  const canSeeProject = (u, p) => p.status === "submitted" || (u && (u.role === "admin" || u.team_id === p.team_id));
 
   function newSession(userId) {
     const token = randomBytes(24).toString("hex");
@@ -188,8 +193,20 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
       conflicts: q("SELECT * FROM conflicts WHERE team_id = ?").all(teamId),
     };
   }
+  // Columns a restore snapshot may write. The snapshot comes back from the
+  // client's undo stack; only these names ever reach the SQL text.
+  const COLUMNS = {
+    teams: ["id", "name", "invite_code", "created_at"],
+    team_members: ["team_id", "user_id", "role", "joined_at"],
+    projects: ["id", "team_id", "name", "tagline", "description", "track_id", "stack", "status", "submitted_at", "updated_at", "repo", "demo"],
+    assignments: ["judge_id", "project_id", "status", "scores", "confidence", "notes", "submitted_at", "updated_at"],
+    votes: ["user_id", "project_id", "created_at"],
+    comments: ["id", "project_id", "user_id", "body", "created_at"],
+    conflicts: ["judge_id", "team_id", "reason"],
+  };
   function insertRow(table, row) {
-    const keys = Object.keys(row);
+    if (!row || typeof row !== "object") throw bad("InvalidSnapshot", `Bad ${table} row in snapshot`);
+    const keys = Object.keys(row).filter((k) => COLUMNS[table].includes(k));
     q(`INSERT INTO ${table} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`).run(...keys.map((k) => row[k]));
   }
 
@@ -221,13 +238,27 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     return { status: 201, body: { token, user: userOut(ctx.user) } };
   });
 
+  // The server's own limit on wrong passwords, per account. The C++ client locks an address
+  // out sooner (5 tries); this one holds even for a client that does not.
+  const LOGIN_LIMIT = 10, LOGIN_WINDOW_MS = 15 * 60e3;
+  const failedLogins = new Map();  // email -> { fails, since }
   route("POST", "/v1/auth/login", (ctx) => {
     const email = str(ctx.body.email ?? "", "Email").toLowerCase();
+    const f = failedLogins.get(email);
+    if (f && Date.now() - f.since > LOGIN_WINDOW_MS) failedLogins.delete(email);
+    else if (f && f.fails >= LOGIN_LIMIT)
+      throw new HttpError(429, "TooManyAttempts", "Too many failed sign-ins for this account. Try again in 15 minutes.");
     if (blocked.has(String(ctx.body.password ?? "")))
       throw new HttpError(403, "DemoLoginsOff", "Demo accounts are switched off on this server");
     const u = q("SELECT * FROM users WHERE email = ?").get(email);
-    if (!u || !checkPassword(String(ctx.body.password ?? ""), u.password_hash))
+    if (!u || !checkPassword(String(ctx.body.password ?? ""), u.password_hash)) {
+      const g = failedLogins.get(email) ?? { fails: 0, since: Date.now() };
+      g.fails++;
+      failedLogins.set(email, g);
+      if (failedLogins.size > 10_000) failedLogins.delete(failedLogins.keys().next().value);  // stays bounded
       throw new HttpError(401, "InvalidCredentials", "Wrong email or password");
+    }
+    failedLogins.delete(email);
     const token = newSession(u.id);
     ctx.user = userById(u.id);
     audit(ctx, "USER_LOGGED_IN", u.handle, "Session issued");
@@ -290,12 +321,18 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
       votesPerUser: ["votes_per_user", (v) => intField(v, "Votes per user", 1, 20)],
     };
     const changed = [];
-    for (const [k, [col, conv]] of Object.entries(map)) {
-      if (!(k in b)) continue;
-      q(`UPDATE event SET ${col} = ? WHERE id = 1`).run(conv(b[k]));
-      changed.push(k);
-    }
-    if (!changed.length) throw bad("NothingToUpdate", "No event fields were given");
+    tx(db, () => {
+      for (const [k, [col, conv]] of Object.entries(map)) {
+        if (!(k in b)) continue;
+        q(`UPDATE event SET ${col} = ? WHERE id = 1`).run(conv(b[k]));
+        changed.push(k);
+      }
+      if (!changed.length) throw bad("NothingToUpdate", "No event fields were given");
+      // The dates must stay in order, whichever of them changed.
+      const e = event();
+      if (!(e.starts_at < e.deadline)) throw unprocessable("InvalidDates", "The deadline must be after the start");
+      if (!(e.deadline < e.results_at)) throw unprocessable("InvalidDates", "The results date must be after the deadline");
+    });
     audit(ctx, "EVENT_UPDATED", "EVENT", `Changed: ${changed.join(", ")}`);
     return { before, after: eventOut(event()) };
   });
@@ -324,31 +361,52 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     const next = ctx.body.role;
     if (!["participant", "judge", "admin"].includes(next)) throw bad("InvalidField", "Role must be participant, judge or admin");
     if (u.id === me.id && next !== "admin") throw unprocessable("SelfDemotion", "You cannot remove your own admin role");
-    const before = { role: u.role, judgeId: u.judge_id ?? null, title: u.judge_id ? q("SELECT title FROM judges WHERE id = ?").get(u.judge_id).title : null };
+    // A judge's assignments (with scores) and conflicts go with the judge record, so they are
+    // returned here: undo sends them back and they are restored with the same judge id.
+    const jid0 = u.judge_id;
+    const before = {
+      role: u.role, judgeId: jid0 ?? null, title: jid0 ? q("SELECT title FROM judges WHERE id = ?").get(jid0).title : null,
+      assignments: jid0 ? q("SELECT * FROM assignments WHERE judge_id = ?").all(jid0).map((r) => ({ ...r })) : [],
+      conflicts: jid0 ? q("SELECT * FROM conflicts WHERE judge_id = ?").all(jid0).map((r) => ({ ...r })) : [],
+    };
+    const list = (v) => (Array.isArray(v) ? v.filter((r) => r && typeof r === "object") : []);
     tx(db, () => {
       if (next !== "participant" && u.team_id) throw unprocessable("InTeam", `${u.name} is in a team; remove them from it first`);
       q("UPDATE users SET role = ? WHERE id = ?").run(next, u.id);
       if (next === "judge" && !u.judge_id) {
-        const jid = ctx.body.judgeId ?? nextId("judges", "JUDGE_", 3);
+        const jid = ctx.body.judgeId != null ? str(ctx.body.judgeId, "Judge id", { min: 1, max: 40 }) : nextId("judges", "JUDGE_", 3);
+        if (q("SELECT 1 FROM judges WHERE id = ?").get(jid)) throw conflict("JudgeExists", `Judge id ${jid} is already in use`);
         q("INSERT INTO judges (id, user_id, title) VALUES (?, ?, ?)").run(jid, u.id, str(ctx.body.title ?? "Judge", "Title", { max: 80 }));
+        // Conflicts first, so a restored assignment can never break one.
+        for (const c of list(ctx.body.conflicts))
+          if (teamRow(c.team_id)) insertRow("conflicts", { ...c, judge_id: jid });
+        for (const a of list(ctx.body.assignments)) {
+          const p = q("SELECT team_id FROM projects WHERE id = ?").get(a.project_id);
+          if (p && !q("SELECT 1 FROM conflicts WHERE judge_id = ? AND team_id = ?").get(jid, p.team_id)) insertRow("assignments", { ...a, judge_id: jid });
+        }
       }
-      if (next !== "judge" && u.judge_id) q("DELETE FROM judges WHERE id = ?").run(u.judge_id);
+      if (next !== "judge" && u.judge_id) q("DELETE FROM judges WHERE id = ?").run(u.judge_id);  // cascades to assignments, conflicts
     });
-    audit(ctx, "ROLE_GRANTED", u.handle, `Role ${u.role} -> ${next}`);
+    const scored = before.assignments.filter((a) => a.status === "submitted").length;
+    audit(ctx, "ROLE_GRANTED", u.handle, `Role ${u.role} -> ${next}` + (jid0 && next !== "judge" && scored ? ` (${scored} submitted scores removed)` : ""));
     return { before, after: userOut(userById(u.id)) };
   });
   route("GET", "/v1/judges", (ctx) => { authUser(ctx); return judgeRows().map(judgeOut); });
 
   // teams
-  route("GET", "/v1/teams", () => q("SELECT * FROM teams ORDER BY id").all().map(teamOut));
+  route("GET", "/v1/teams", (ctx) => {
+    const u = authUser(ctx, false);
+    return q("SELECT * FROM teams ORDER BY id").all().map((t) => teamOut(t, u));
+  });
   route("GET", "/v1/teams/:id", (ctx) => {
     const t = teamRow(ctx.params.id);
     if (!t) throw notFound("Team");
-    return teamOut(t);
+    return teamOut(t, authUser(ctx, false));
   });
   route("POST", "/v1/teams", (ctx) => {
     const u = role(ctx, "participant");
     if (u.team_id) throw conflict("AlreadyInTeam", "You are already in a team. Leave it first.");
+    if (deadlinePassed()) throw unprocessable("DeadlinePassed", "Teams are locked: the submission deadline has passed");
     const name = str(ctx.body.name, "Team name", { min: 2, max: 40 });
     if (q("SELECT 1 FROM teams WHERE name = ?").get(name)) throw conflict("TeamNameTaken", "That team name is taken");
     const id = nextId("teams", "t", 2);
@@ -358,20 +416,33 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
       q("INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES (?, ?, 'captain', ?)").run(id, u.id, now());
     });
     audit(ctx, "TEAM_CREATED", id, name);
-    return { status: 201, body: teamOut(teamRow(id)) };
+    return { status: 201, body: teamOut(teamRow(id), true) };
   });
-  route("POST", "/v1/teams/:id/join", (ctx) => {
+  function joinTeam(ctx, findTeam) {
     const u = role(ctx, "participant");
     if (u.team_id) throw conflict("AlreadyInTeam", "You are already in a team. Leave it first.");
-    const t = teamRow(ctx.params.id);
-    if (!t) throw notFound("Team");
-    if (String(ctx.body.inviteCode ?? "").toUpperCase() !== t.invite_code) throw forbidden("Invite code does not match this team");
+    if (deadlinePassed()) throw unprocessable("DeadlinePassed", "Teams are locked: the submission deadline has passed");
+    const code = String(ctx.body.inviteCode ?? "").trim().toUpperCase();
+    const t = findTeam(code);
     const size = q("SELECT COUNT(*) AS n FROM team_members WHERE team_id = ?").get(t.id).n;
     if (size >= event().max_team_size) throw conflict("TeamFull", `${t.name} already has ${size} members`);
     q("INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)").run(t.id, u.id, now());
     audit(ctx, "TEAM_MEMBER_JOINED", t.id, "Joined via invite code");
-    return teamOut(t);
-  });
+    return teamOut(t, true);
+  }
+  // Join a known team (the client found the team id in its own cache of codes).
+  route("POST", "/v1/teams/:id/join", (ctx) => joinTeam(ctx, (code) => {
+    const t = teamRow(ctx.params.id);
+    if (!t) throw notFound("Team");
+    if (code !== t.invite_code) throw forbidden("Invite code does not match this team");
+    return t;
+  }));
+  // Join by code alone: the server looks the code up. Clients never see other teams' codes.
+  route("POST", "/v1/teams/join", (ctx) => joinTeam(ctx, (code) => {
+    const t = code ? q("SELECT * FROM teams WHERE invite_code = ?").get(code) : null;
+    if (!t) throw notFound("Team for that invite code");
+    return t;
+  }));
   route("POST", "/v1/teams/leave", (ctx) => {
     const u = role(ctx, "participant");
     if (!u.team_id) throw unprocessable("NotInTeam", "You are not in a team");
@@ -418,7 +489,7 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
       for (const c of s.conflicts ?? []) if (q("SELECT 1 FROM judges WHERE id = ?").get(c.judge_id)) insertRow("conflicts", c);
     });
     audit(ctx, "TEAM_RESTORED", s.team.id, `${s.team.name} restored (undo)`);
-    return teamOut(teamRow(s.team.id));
+    return teamOut(teamRow(s.team.id), true);
   });
   route("DELETE", "/v1/teams/:id/members/:userId", (ctx) => {
     role(ctx, "admin");
@@ -439,20 +510,17 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     if (q("SELECT 1 FROM team_members WHERE user_id = ?").get(m.user_id)) throw conflict("AlreadyInTeam", "That user is already in a team");
     insertRow("team_members", { team_id: ctx.params.id, user_id: m.user_id, role: m.role ?? "member", joined_at: m.joined_at ?? now() });
     audit(ctx, "TEAM_MEMBER_RESTORED", ctx.params.id, m.user_id);
-    return teamOut(teamRow(ctx.params.id));
+    return teamOut(teamRow(ctx.params.id), true);
   });
 
   // projects & submission
   route("GET", "/v1/projects", (ctx) => {
     const u = authUser(ctx, false);
-    const rows = u
-      ? q("SELECT * FROM projects ORDER BY id").all()
-      : q("SELECT * FROM projects WHERE status = 'submitted' ORDER BY id").all();
-    return rows.map(projectOut);
+    return q("SELECT * FROM projects ORDER BY id").all().filter((p) => canSeeProject(u, p)).map(projectOut);
   });
   route("GET", "/v1/projects/:id", (ctx) => {
     const p = q("SELECT * FROM projects WHERE id = ?").get(Number(ctx.params.id));
-    if (!p || (p.status !== "submitted" && !authUser(ctx, false))) throw notFound("Project");
+    if (!p || !canSeeProject(authUser(ctx, false), p)) throw notFound("Project");
     return projectOut(p);
   });
   function myTeamGuard(ctx) {
@@ -510,9 +578,14 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     if (!q("SELECT 1 FROM judges WHERE id = ?").get(judgeId)) throw notFound("Judge");
     if (!teamRow(teamId)) throw notFound("Team");
     if (q("SELECT 1 FROM conflicts WHERE judge_id = ? AND team_id = ?").get(judgeId, teamId)) throw conflict("ConflictExists", "Conflict already recorded");
-    q("INSERT INTO conflicts (judge_id, team_id, reason) VALUES (?, ?, ?)").run(judgeId, teamId, str(ctx.body.reason ?? "", "Reason", { max: 120 }));
-    audit(ctx, "CONFLICT_ADDED", `${judgeId}/${teamId}`, ctx.body.reason ?? "");
-    return { status: 201, body: { judgeId, teamId, reason: ctx.body.reason ?? "" } };
+    const reason = str(ctx.body.reason ?? "", "Reason", { max: 120 });
+    // A judge who now has a conflict must not keep reviewing that team's project.
+    const removed = tx(db, () => {
+      q("INSERT INTO conflicts (judge_id, team_id, reason) VALUES (?, ?, ?)").run(judgeId, teamId, reason);
+      return q(`DELETE FROM assignments WHERE judge_id = ? AND project_id IN (SELECT id FROM projects WHERE team_id = ?)`).run(judgeId, teamId).changes;
+    });
+    audit(ctx, "CONFLICT_ADDED", `${judgeId}/${teamId}`, reason + (removed ? ` (${removed} assignment removed)` : ""));
+    return { status: 201, body: { judgeId, teamId, reason, removedAssignments: Number(removed) } };
   });
   route("DELETE", "/v1/conflicts/:judgeId/:teamId", (ctx) => {
     role(ctx, "admin");
@@ -560,6 +633,10 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     const a = q("SELECT * FROM assignments WHERE judge_id = ? AND project_id = ?").get(u.judge_id, pid);
     if (!a) throw forbidden("This project is not assigned to you");
     if (!event().judging_open) throw unprocessable("JudgingClosed", "Judging is closed");
+    if (event().results_published) throw unprocessable("ResultsPublished", "Results are published; scores are locked");
+    const team = q("SELECT team_id FROM projects WHERE id = ?").get(pid);
+    if (team && q("SELECT 1 FROM conflicts WHERE judge_id = ? AND team_id = ?").get(u.judge_id, team.team_id))
+      throw unprocessable("ConflictOfInterest", "You have a conflict of interest with this team");
     const leaves = rubricLeaves();
     const scores = ctx.body.scores ?? {};
     for (const [k, v] of Object.entries(scores)) {
@@ -573,6 +650,10 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
       const missing = [...leaves.keys()].filter((k) => scores[k] == null);
       if (missing.length) throw unprocessable("IncompleteScore", `Score every criterion first (missing: ${missing.join(", ")})`);
     }
+    // A submitted score stays the official one until the judge submits again: a draft save
+    // over it would take it out of the ranking, and leaving the edit would withdraw it.
+    if (action === "save" && a.status === "submitted")
+      throw conflict("AlreadySubmitted", "This score is submitted. Submit again to change it");
     const status = action === "submit" ? "submitted" : action === "flag" ? "flagged" : Object.keys(scores).length ? "in_progress" : a.status;
     const confidence = Math.min(5, Math.max(1, Math.round(Number(ctx.body.confidence ?? a.confidence))));
     q(`UPDATE assignments SET scores = ?, notes = ?, confidence = ?, status = ?, submitted_at = ?, updated_at = ? WHERE judge_id = ? AND project_id = ?`)
@@ -593,10 +674,17 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     const u = authUser(ctx);
     return q("SELECT project_id FROM votes WHERE user_id = ? ORDER BY created_at").all(u.id).map((r) => r.project_id);
   });
-  route("POST", "/v1/votes", (ctx) => {
+  // Judges and admins do not vote: judges already score, and admins can see the live tally.
+  const voter = (ctx) => {
     const u = authUser(ctx);
+    if (u.role !== "participant") throw forbidden("Only participants can vote in the community round");
     const e = event();
     if (!e.voting_open) throw unprocessable("VotingClosed", "Voting is closed");
+    if (e.results_published) throw unprocessable("VotingClosed", "Results are published; voting is closed");
+    return [u, e];
+  };
+  route("POST", "/v1/votes", (ctx) => {
+    const [u, e] = voter(ctx);
     const p = q("SELECT * FROM projects WHERE id = ?").get(Number(ctx.body.projectId));
     if (!p || p.status !== "submitted") throw notFound("Project");
     if (u.team_id && p.team_id === u.team_id) throw unprocessable("OwnProject", "You cannot vote for your own team");
@@ -608,8 +696,7 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
     return { status: 201, body: { ok: true, remaining: e.votes_per_user - used - 1 } };
   });
   route("DELETE", "/v1/votes/:projectId", (ctx) => {
-    const u = authUser(ctx);
-    if (!event().voting_open) throw unprocessable("VotingClosed", "Voting is closed");
+    const [u] = voter(ctx);
     const r = q("DELETE FROM votes WHERE user_id = ? AND project_id = ?").run(u.id, Number(ctx.params.projectId));
     if (!r.changes) throw notFound("Vote");
     audit(ctx, "VOTE_WITHDRAWN", `PROJECT_${pad(Number(ctx.params.projectId))}`, "Vote withdrawn");
@@ -622,14 +709,18 @@ export function createApp(db, { google = null, blockedPasswords = [] } = {}) {
   });
 
   // comments
-  route("GET", "/v1/projects/:id/comments", (ctx) =>
-    q(`SELECT c.id, c.body, c.created_at, u.name, u.handle FROM comments c JOIN users u ON u.id = c.user_id
-       WHERE c.project_id = ? ORDER BY c.created_at DESC`).all(Number(ctx.params.id))
-      .map((c) => ({ id: `c${c.id}`, author: c.name, handle: c.handle, body: c.body, at: c.created_at })));
+  route("GET", "/v1/projects/:id/comments", (ctx) => {
+    const p = q("SELECT * FROM projects WHERE id = ?").get(Number(ctx.params.id));
+    if (!p || !canSeeProject(authUser(ctx, false), p)) throw notFound("Project");
+    return q(`SELECT c.id, c.body, c.created_at, u.name, u.handle FROM comments c JOIN users u ON u.id = c.user_id
+       WHERE c.project_id = ? ORDER BY c.created_at DESC`).all(p.id)
+      .map((c) => ({ id: `c${c.id}`, author: c.name, handle: c.handle, body: c.body, at: c.created_at }));
+  });
   route("POST", "/v1/projects/:id/comments", (ctx) => {
     const u = authUser(ctx);
     const pid = Number(ctx.params.id);
-    if (!q("SELECT 1 FROM projects WHERE id = ?").get(pid)) throw notFound("Project");
+    const p = q("SELECT * FROM projects WHERE id = ?").get(pid);
+    if (!p || !canSeeProject(u, p)) throw notFound("Project");
     const body = str(ctx.body.body, "Comment", { min: 1, max: 1000 });
     const r = q("INSERT INTO comments (project_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").run(pid, u.id, body, now());
     audit(ctx, "COMMENT_POSTED", `PROJECT_${pad(pid)}`, "Comment published");

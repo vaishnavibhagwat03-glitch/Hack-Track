@@ -19,7 +19,13 @@ json HackTrack::setRole(const std::string& token, const std::string& userId, con
     json res = call("PUT", "/v1/users/" + userId + "/role", &b, token, "Change role");
     const json& before = res["before"];
     json rev = {{"role", before["role"]}};
-    if (before["judgeId"].is_string()) { rev["judgeId"] = before["judgeId"]; rev["title"] = before["title"]; }
+    if (before["judgeId"].is_string()) {
+        // Undo gives the judge back the same id, their scores and their conflicts of interest.
+        rev["judgeId"] = before["judgeId"];
+        rev["title"] = before["title"];
+        if (before.contains("assignments")) rev["assignments"] = before["assignments"];
+        if (before.contains("conflicts")) rev["conflicts"] = before["conflicts"];
+    }
     DynArray<Request> reverse;
     reverse.push(Request{"PUT", "/v1/users/" + userId + "/role", rev.dump(), "", ""});
     undo_.record("Change role of " + jstr(res["after"], "name") + " to " + b["role"].get<std::string>(), s.user.handle, reverse);

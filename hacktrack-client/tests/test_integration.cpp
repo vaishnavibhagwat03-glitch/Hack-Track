@@ -56,7 +56,8 @@ TEST("2. Server stopped: 3 retries, then network error") {
 TEST("3. Submit after deadline: DeadlinePassed, nothing sent") {
     HackTrack app("127.0.0.1", port());
     std::string admin = login(app, "admin@hacktrack.dev", "admin123");
-    json before = app.updateEvent(admin, {{"deadline", "2001-01-01T00:00:00Z"}});
+    // The start moves too: the server keeps start < deadline < results.
+    json before = app.updateEvent(admin, {{"startsAt", "2000-01-01T00:00:00Z"}, {"deadline", "2001-01-01T00:00:00Z"}});
     std::string p = login(app, "participant@hacktrack.dev", "participant123");
     app.submission(p);  // warm the cache
     long long sent = app.queue().sent();
@@ -81,7 +82,9 @@ TEST("5. Assign judges with conflicts: no judge gets a conflicting team") {
     CHECK(r["conflictsAvoided"].get<long long>() > 0);
     json conflicts = app.conflicts(admin)["conflicts"];
     json teams = app.listTeams(admin);
-    for (const json& a : app.judgingOverview(admin)["assignments"]) {
+    json overview = app.judgingOverview(admin);  // a temporary's ["assignments"] would dangle in the loop
+    CHECK(overview["assignments"].size() > 0);
+    for (const json& a : overview["assignments"]) {
         std::string teamId;
         for (const json& t : teams) if (t["projectId"] == a["projectId"]) teamId = t["id"];
         for (const json& c : conflicts) CHECK(!(c["judgeId"] == a["judgeId"] && c["teamId"] == teamId));
@@ -145,6 +148,94 @@ TEST("Session role is cached in the hash table (no server call)") {
     CHECK_EQ(app.queue().sent(), sent);
     CHECK_EQ(expectError([&] { app.users(t); }), std::string("Forbidden"));  // refused before sending
     CHECK_EQ(app.queue().sent(), sent);
+}
+
+TEST("Judges and admins cannot vote: refused in the client, nothing sent") {
+    HackTrack app("127.0.0.1", port());
+    std::string j = login(app, "judge@hacktrack.dev", "judge123");
+    std::string admin = login(app, "admin@hacktrack.dev", "admin123");
+    long long sent = app.queue().sent();
+    CHECK_EQ(expectError([&] { app.castVote(j, 47); }), std::string("Forbidden"));
+    CHECK_EQ(expectError([&] { app.castVote(admin, 47); }), std::string("Forbidden"));
+    CHECK_EQ(app.queue().sent(), sent);
+}
+
+TEST("Another team's draft is hidden; your own draft is visible") {
+    HackTrack app("127.0.0.1", port());
+    std::string own = login(app, "participant@hacktrack.dev", "participant123");  // Void Runners, project 12 is a draft
+    std::string solo = login(app, "solo@hacktrack.dev", "participant123");
+    auto lists = [&](const std::string& t, int id) {
+        json res = app.listProjects(t, "id", "", "");  // keep it alive: a temporary's ["projects"] would dangle
+        for (const json& p : res["projects"]) if (p["id"] == id) return true;
+        return false;
+    };
+    CHECK(lists(own, 12));
+    CHECK(!lists(solo, 12));
+    CHECK_EQ(expectError([&] { app.getProject(solo, 12); }), std::string("NotFound"));
+    CHECK_EQ(app.getProject(own, 12)["project"]["id"].get<int>(), 12);
+}
+
+TEST("Demoting a judge, then undo: same judge id, scores and conflicts come back") {
+    HackTrack app("127.0.0.1", port());
+    std::string admin = login(app, "admin@hacktrack.dev", "admin123");
+    app.runAssignment(admin, {{"mode", "fill"}});
+    std::string j = login(app, "judge@hacktrack.dev", "judge123");
+    json q = app.judgeQueue(j)["queue"];
+    CHECK(q.size() > 0);
+    int pid = q[0]["projectId"];
+    json scores = json::object();
+    std::function<void(const json&)> walk = [&](const json& nodes) {  // every leaf criterion, any depth
+        for (const json& n : nodes) {
+            if (n.contains("children") && n["children"].is_array()) walk(n["children"]);
+            else scores[n["id"].get<std::string>()] = 7;
+        }
+    };
+    json rubric = app.bootstrap(j)["rubric"];
+    walk(rubric);
+    app.saveScore(j, pid, {{"scores", scores}, {"action", "submit"}});
+    auto count = [&](const char* what) {
+        json o = app.judgingOverview(admin);
+        int n = 0;
+        for (const json& a : o["assignments"]) if (a["judgeId"] == "JUDGE_014" && (std::string(what) == "all" || a["status"] == what)) ++n;
+        return n;
+    };
+    auto conflictCount = [&] {
+        json c = app.conflicts(admin);
+        int n = 0;
+        for (const json& x : c["conflicts"]) if (x["judgeId"] == "JUDGE_014") ++n;
+        return n;
+    };
+    int assigned = count("all"), conflictsBefore = conflictCount();
+    CHECK_EQ(count("submitted"), 1);
+    std::string uid = app.me(j)["id"];
+    app.setRole(admin, uid, {{"role", "participant"}});
+    CHECK_EQ(count("all"), 0);
+    app.undo(admin);
+    CHECK_EQ(count("all"), assigned);
+    CHECK_EQ(count("submitted"), 1);
+    CHECK_EQ(conflictCount(), conflictsBefore);
+    app.undo(admin);  // the assignment run
+}
+
+TEST("Join by invite code: the client never holds other teams' codes; the server resolves it") {
+    HackTrack app("127.0.0.1", port());
+    std::string admin = login(app, "admin@hacktrack.dev", "admin123");
+    std::string code;
+    {
+        json teams = app.listTeams(admin);
+        for (const json& t : teams) if (t["id"] == "t04" && t["members"].size() < 5) code = t["inviteCode"];
+    }
+    CHECK(!code.empty());
+    HackTrack fresh("127.0.0.1", port());  // a separate client, as a joiner would use
+    std::string solo = login(fresh, "solo@hacktrack.dev", "participant123");
+    {
+        json teams = fresh.listTeams(solo);
+        for (const json& t : teams) CHECK(!t.contains("inviteCode"));
+    }
+    CHECK_EQ(expectError([&] { fresh.joinTeam(solo, {{"inviteCode", "NOPE00"}}); }), std::string("InvalidInviteCode"));
+    json joined = fresh.joinTeam(solo, {{"inviteCode", code}});
+    CHECK_EQ(joined["id"], std::string("t04"));
+    fresh.leaveTeam(solo);  // leave the database as it was
 }
 
 int main() { return httest::runAll(); }

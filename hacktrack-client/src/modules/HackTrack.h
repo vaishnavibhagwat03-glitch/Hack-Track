@@ -45,7 +45,7 @@ public:
     json bootstrap(const std::string& token);
     json listProjects(const std::string& token, const std::string& sort, const std::string& track, const std::string& q);
     json getProject(const std::string& token, int id);
-    json comments(int projectId);
+    json comments(const std::string& token, int projectId);
     json addComment(const std::string& token, int projectId, const json& body);
 
     // ── teams & submission (participant) ──
@@ -125,7 +125,7 @@ private:
 
     long long loadedAtMs_ = 0;
     bool dirty_ = true;
-    bool loadedWithAuth_ = false;
+    std::string loadedScope_;  // whose view the cache holds: "anon", "admin", "team t03", "signed-in"
     long long cacheHits_ = 0, cacheMisses_ = 0;
 
     // Last results of the algorithms, kept for the inspector.
@@ -142,6 +142,7 @@ private:
     const Judge* judgeById(const std::string& id) const;
     json projectSummary(const Project& p) const;
     json teamPublic(const Team& t, bool showInvite) const;
+    bool canSee(const Session* s, const Project& p) const;  // drafts: own team and admins only
     void checkDeadline() const;
     DynArray<Assignment> fetchAssignments(const std::string& token, const char* label);
     RankingResult computeRanking(const std::string& token, bool byNormalized);

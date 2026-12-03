@@ -28,10 +28,16 @@ UndoEntry UndoManager::undo(const std::string& token) {
     queue_.flush();
     for (const Response& r : results) {
         if (r.ok()) continue;
-        stack_.push(e);  // keep it so the admin can retry
         json b = r.parsed();
-        if (r.networkError) throw ApiError(503, "NetworkError", "Server unreachable; undo kept for retry");
-        throw ApiError(r.status, b.value("error", "UndoFailed"), "Undo failed: " + b.value("message", std::string("server refused")));
+        // Network trouble or a server error may pass: keep the entry so the admin can retry.
+        if (r.networkError || r.status >= 500) {
+            stack_.push(e);
+            throw ApiError(503, "NetworkError", "Server unreachable; undo kept for retry");
+        }
+        // The server refused (4xx): the data changed since, and retrying would fail the same
+        // way and block every older entry underneath. Drop it and say why.
+        throw ApiError(r.status, b.value("error", "UndoFailed"),
+                       "Undo of \"" + e.label + "\" is no longer possible and was removed: " + b.value("message", std::string("server refused")));
     }
     return e;
 }

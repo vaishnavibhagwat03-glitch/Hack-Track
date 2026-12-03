@@ -37,6 +37,8 @@ json HackTrack::saveScore(const std::string& token, int projectId, const json& b
     requireRole(token, "judge");
     refresh(token);
     if (!event_.judgingOpen) throw ApiError(422, "JudgingClosed", "Judging is closed");
+    if (event_.resultsPublished) throw ApiError(422, "ResultsPublished", "Results are published; scores are locked");
+    if (!body.is_object()) throw ApiError(400, "InvalidField", "Send the scores as an object");
 
     // Validate every value against the rubric's leaf criteria before sending.
     json scores = body.contains("scores") && body["scores"].is_object() ? body["scores"] : json::object();
@@ -48,7 +50,8 @@ json HackTrack::saveScore(const std::string& token, int projectId, const json& b
         if (!it.value().is_number() || it.value().get<double>() < 0 || it.value().get<double>() > max)
             throw ApiError(422, "InvalidScore", it.key() + " must be between 0 and " + std::to_string((int)max) + "; nothing was sent");
     }
-    json b = {{"scores", scores}, {"notes", body.value("notes", std::string())}, {"confidence", body.value("confidence", 3)},
+    int confidence = body.contains("confidence") && body["confidence"].is_number() ? (int)body["confidence"].get<double>() : 3;
+    json b = {{"scores", scores}, {"notes", body.value("notes", std::string())}, {"confidence", confidence},
               {"action", body.value("action", std::string("save"))}};
     json res = call("PUT", "/v1/assignments/" + std::to_string(projectId), &b, token,
                     b["action"] == "submit" ? "Submit final score" : "Save score draft");
@@ -128,8 +131,15 @@ json HackTrack::runAssignment(const std::string& token, const json& body) {
     DynArray<Assignment> kept;
     HashChaining<std::string, bool> existing;
     HashChaining<int, int> already;
+    int droppedConflicts = 0;
     for (const Assignment& a : current) {
         if (mode == "rebalance" && a.status == "not_started") continue;
+        // A conflict recorded after this assignment was made: the judge comes off the project
+        // (the server would refuse to save the set otherwise).
+        const int* ji = judgeIndex_.get(a.judgeId);
+        const Project* ap = projectCache_.get(a.projectId);
+        const int* ti = ap ? teamIndex_.get(ap->teamId) : nullptr;
+        if (ji && ti && g.hasConflict(*ji, *ti)) { ++droppedConflicts; continue; }
         kept.push(a);
         existing.put(pairKey(a.judgeId, a.projectId), true);
         int* c = already.get(a.projectId);
@@ -174,7 +184,7 @@ json HackTrack::runAssignment(const std::string& token, const json& body) {
     for (const AssignedPair& p : created) made.push_back({{"judgeId", p.judgeId}, {"projectId", p.projectId}});
     lastAssign_ = {{"at", nowIso()}, {"mode", mode}, {"perProject", perProject}, {"created", created.size()}, {"kept", kept.size()},
                    {"shortages", sh}, {"conflictChecks", stats.conflictChecks}, {"conflictsAvoided", stats.conflictsAvoided},
-                   {"rotations", stats.rotations}, {"nextJudge", rotationHead_}};
+                   {"rotations", stats.rotations}, {"nextJudge", rotationHead_}, {"droppedConflicts", droppedConflicts}};
     json out = lastAssign_;
     out["pairs"] = made;
     out["complete"] = shortages.empty();
@@ -227,6 +237,8 @@ json HackTrack::addConflict(const std::string& token, const json& body) {
     json b = {{"judgeId", body.value("judgeId", std::string())}, {"teamId", body.value("teamId", std::string())},
               {"reason", body.value("reason", std::string())}};
     json res = call("POST", "/v1/conflicts", &b, token, "Add conflict of interest");
+    // The server also takes the judge off that team's project; undo removes only the conflict.
+    if (res.value("removedAssignments", 0) > 0) dirty_ = true;
     DynArray<Request> reverse;
     reverse.push(Request{"DELETE", "/v1/conflicts/" + b["judgeId"].get<std::string>() + "/" + b["teamId"].get<std::string>(), "", "", ""});
     undo_.record("Add conflict " + b["judgeId"].get<std::string>() + " / " + b["teamId"].get<std::string>(), s.user.handle, reverse);

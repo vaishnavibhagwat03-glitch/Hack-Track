@@ -47,11 +47,29 @@ std::string lower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
     return s;
 }
+// "vaishnavi@example.com" -> "v***@example.com": every signed-in user can read the trace.
+std::string maskEmail(const std::string& e) {
+    std::size_t at = e.find('@');
+    if (at == std::string::npos || at == 0) return "***";
+    return e.substr(0, 1) + "***" + e.substr(at);
+}
 }  // namespace
+
+bool HackTrack::canSee(const Session* s, const Project& p) const {
+    if (p.status == "submitted") return true;
+    return s && (s->user.role == "admin" || (!s->user.teamId.empty() && s->user.teamId == p.teamId));
+}
 
 void HackTrack::refresh(const std::string& token, bool force) {
     bool authed = !token.empty();
-    if (!force && !dirty_ && nowMs() - loadedAtMs_ < 5000 && (loadedWithAuth_ || !authed)) {
+    // The server answers each user with what that user may see (drafts and invite codes
+    // only for their own team; everything for admins), so the cache is kept per view.
+    std::string scope = "anon";
+    if (authed) {
+        Session s = requireSession(token);
+        scope = s.user.role == "admin" ? "admin" : !s.user.teamId.empty() ? "team " + s.user.teamId : "signed-in";
+    }
+    if (!force && !dirty_ && nowMs() - loadedAtMs_ < 5000 && scope == loadedScope_) {
         ++cacheHits_;
         return;
     }
@@ -90,7 +108,8 @@ void HackTrack::refresh(const std::string& token, bool force) {
     for (const json& t : tms) {
         teams_.push(teamFrom(t));
         teamIndex_.put(teams_.back().id, teams_.size() - 1);
-        inviteCodes_.put(teams_.back().inviteCode, teams_.back().id);
+        // Only codes this user may see arrive (own team; all for admins).
+        if (!teams_.back().inviteCode.empty()) inviteCodes_.put(teams_.back().inviteCode, teams_.back().id);
     }
 
     if (authed) {
@@ -105,7 +124,7 @@ void HackTrack::refresh(const std::string& token, bool force) {
     }
 
     loadedAtMs_ = nowMs();
-    loadedWithAuth_ = authed;
+    loadedScope_ = scope;
     dirty_ = false;
     trace_.ds("BST<int,int>", "rebuild project index", std::to_string(projectIndex_.size()) + " nodes, height " + std::to_string(projectIndex_.height()));
     trace_.ds("HashProbing<code,team>", "rebuild invite codes", std::to_string(inviteCodes_.size()) + " codes in " + std::to_string(inviteCodes_.capacity()) + " slots");
@@ -228,7 +247,7 @@ json HackTrack::login(const json& body, const std::string& clientIp) {
     refuseIfLocked(accountKey);
     json res;
     try {
-        res = call("POST", "/v1/auth/login", &b, "", "Log in " + b["email"].get<std::string>());
+        res = call("POST", "/v1/auth/login", &b, "", "Log in " + maskEmail(email));
     } catch (const ApiError& e) {
         if (e.status == 401) {
             int n = countFailure(accountKey, kMaxFailsPerAccount);
@@ -295,14 +314,15 @@ json HackTrack::bootstrap(const std::string& token) {
 
 json HackTrack::listProjects(const std::string& token, const std::string& sort, const std::string& track, const std::string& q) {
     bool authed = !token.empty();
-    if (authed) requireSession(token);
+    Session s;
+    if (authed) s = requireSession(token);
     refresh(token);
 
     // Linear filter into a working array.
     DynArray<Project> list;
     std::string needle = lower(q);
     for (const Project& p : projects_) {
-        if (!authed && p.status != "submitted") continue;
+        if (!canSee(authed ? &s : nullptr, p)) continue;  // other teams' drafts stay private
         if (!track.empty() && track != "all" && p.trackId != track) continue;
         if (!needle.empty()) {
             const Team* t = teamById(p.teamId);
@@ -356,7 +376,7 @@ json HackTrack::getProject(const std::string& token, int id) {
     linearSearch(projects_.raw(), projects_.size(), [id](const Project& x) { return x.id == id; }, linComps);
     trace_.ds("BST<int,int>", "find(" + std::to_string(id) + ")", std::to_string(bstComps) + " comparisons (binary " + std::to_string(binComps) +
               ", linear " + std::to_string(linComps) + ")");
-    if (!p || (p->status != "submitted" && !authed)) throw ApiError(404, "NotFound", "Project not found");
+    if (!p || !canSee(authed ? &s : nullptr, *p)) throw ApiError(404, "NotFound", "Project not found");
 
     json j = projectSummary(*p);
     const Team* t = teamById(p->teamId);
@@ -367,8 +387,9 @@ json HackTrack::getProject(const std::string& token, int id) {
     return out;
 }
 
-json HackTrack::comments(int projectId) {
-    return call("GET", "/v1/projects/" + std::to_string(projectId) + "/comments", nullptr, "", "Load comments");
+json HackTrack::comments(const std::string& token, int projectId) {
+    if (!token.empty()) requireSession(token);
+    return call("GET", "/v1/projects/" + std::to_string(projectId) + "/comments", nullptr, token, "Load comments");
 }
 
 json HackTrack::addComment(const std::string& token, int projectId, const json& body) {
@@ -408,6 +429,8 @@ json HackTrack::myTeam(const std::string& token) {
 
 json HackTrack::createTeam(const std::string& token, const json& body) {
     requireRole(token, "participant");
+    refresh(token);
+    checkDeadline();
     json b = {{"name", body.value("name", std::string())}};
     json res = call("POST", "/v1/teams", &b, token, "Create team");
     dirty_ = true;
@@ -420,14 +443,23 @@ json HackTrack::joinTeam(const std::string& token, const json& body) {
     if (!s.user.teamId.empty()) throw ApiError(409, "AlreadyInTeam", "You are already in a team. Leave it first.");
     std::string code = body.value("inviteCode", std::string());
     for (char& c : code) c = (char)std::toupper((unsigned char)c);
+    if (code.empty()) throw ApiError(400, "InvalidField", "Enter an invite code; nothing was sent");
     refresh(token);
-    // Unit 6: O(1) average lookup with linear probing.
+    checkDeadline();  // teams are locked after the deadline
+    // Unit 6: O(1) average lookup with linear probing, in the codes this client has been
+    // given. The server never sends other teams' codes, so a joiner's lookup is normally a
+    // miss and the server resolves the code; a hit saves that lookup on the server.
     std::string* teamId = inviteCodes_.get(code);
-    if (!teamId) { refresh(token, true); teamId = inviteCodes_.get(code); }
-    trace_.ds("HashProbing<code,team>", "get(" + code + ")", teamId ? "-> " + *teamId : "miss");
-    if (!teamId) throw ApiError(404, "InvalidInviteCode", "No team has that invite code");
+    trace_.ds("HashProbing<code,team>", "get(" + code + ")", teamId ? "hit -> " + *teamId : "miss -> server resolves the code");
     json b = {{"inviteCode", code}};
-    json res = call("POST", "/v1/teams/" + *teamId + "/join", &b, token, "Join team by invite code");
+    json res;
+    try {
+        res = teamId ? call("POST", "/v1/teams/" + *teamId + "/join", &b, token, "Join team by invite code (cached team)")
+                     : call("POST", "/v1/teams/join", &b, token, "Join team by invite code");
+    } catch (const ApiError& e) {
+        if (e.status == 404) throw ApiError(404, "InvalidInviteCode", "No team has that invite code");
+        throw;
+    }
     dirty_ = true;
     sessions_.remove(token);
     return res;
